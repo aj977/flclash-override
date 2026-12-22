@@ -64,7 +64,10 @@ function main(config) {
   var groups = [];
   groups.push({
     name: "节点选择", type: "select",
-    proxies: uniq(["自动选择"].concat(regions.map(function (r) { return r.name; })).concat(["DIRECT"]))
+    // 地区组是自动测速组（节点超时会自动换同地区其他节点）；
+    // 全部节点也列在后面，想手动钉住某个节点时选它
+    proxies: uniq(["自动选择"].concat(regions.map(function (r) { return r.name; }))
+      .concat(["DIRECT"]).concat(names))
   });
   groups.push({
     name: "AI专用", type: "select",
@@ -92,8 +95,14 @@ function main(config) {
     url: testUrl, interval: OPTIONS.healthInterval,
     tolerance: OPTIONS.tolerance, lazy: true, "max-failed-times": 3
   });
+  // 地区组用 url-test：当前节点超时/失效会自动切到同地区其他节点，
+  // 不会像 select 组那样钉死在一个死节点上。lazy 表示用到才测速。
   regions.forEach(function (r) {
-    groups.push({ name: r.name, type: "select", proxies: r.nodes });
+    groups.push({
+      name: r.name, type: "url-test", proxies: r.nodes,
+      url: testUrl, interval: 300, tolerance: OPTIONS.tolerance,
+      lazy: true, "max-failed-times": 3
+    });
   });
   config["proxy-groups"] = groups;
 
