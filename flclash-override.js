@@ -93,10 +93,10 @@ function main(config) {
   });
   groups.push({
     name: "AI专用", type: "select",
-    // 默认 AI稳定：平时固定用排在前面的节点，死了才顺延，不按延迟来回跳 IP；
-    // 想按速度自动挑就选某个地区组，想钉死就选后面的单个节点
-    proxies: uniq(["AI稳定", regionGroup("台湾"), regionGroup("日本"), regionGroup("新加坡"),
-      regionGroup("美国"), regionGroup("韩国"), regionGroup("英国")]
+    // 默认地区组（台湾优先）：按延迟自动挑、节点死了自动换；
+    // 想固定 IP 不跳就选 AI稳定，想钉死某个节点就选后面的单个节点
+    proxies: uniq([regionGroup("台湾"), regionGroup("日本"), regionGroup("新加坡"),
+      regionGroup("美国"), regionGroup("韩国"), regionGroup("英国"), "AI稳定"]
       .concat(aiPool).concat(["节点选择"]))
   });
   groups.push({
