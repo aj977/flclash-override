@@ -8,13 +8,35 @@
 var OPTIONS = {
   allowLan: false,      // 是否把代理共享给局域网其他设备；false 更安全
   enableAdsBlock: true, // 广告拦截默认开启；某个 App 异常时可在「广告拦截」组切到 DIRECT
-  healthInterval: 600,  // 自动测速间隔（秒）
-  tolerance: 80         // 自动切换容差（ms），越大越不容易频繁换 IP
+  healthInterval: 240,  // 自动测速间隔（秒），越小越快发现死节点，测速流量略增
+  tolerance: 80,        // 自动切换容差（ms），越大越不容易频繁换 IP
+  preferredNodes: [],   // 实测好用的节点名/关键词，如 ["香港 01", "日本 03"]，优先排前面
+  blockedNodes: [],     // 实测总超时的节点名/关键词，如 ["美国 02"]，从各组里排除
+  blockQuic: false,     // true 时拦截国外 QUIC(UDP 443) 强制回退 TCP，UDP 差的节点可试
+  customDirect: [],     // 自定义直连域名，如 ["example.com", "foo.cn"]，含子域名
+  customProxy: []       // 自定义走代理域名，如 ["example.org"]
 };
 
 function main(config) {
   var proxies = config.proxies || [];
-  var names = proxies.map(function (p) { return p.name; });
+  var allNames = proxies.map(function (p) { return p.name; });
+  // 排除信息/假节点和用户标记总超时的节点，避免自动组选到它们
+  var badPattern = /官网|剩余|到期|流量|订阅|通知|公告|客服|群组|频道/;
+  var names = allNames.filter(function (n) {
+    if (badPattern.test(n)) return false;
+    return !(OPTIONS.blockedNodes || []).some(function (k) { return n.indexOf(k) >= 0; });
+  });
+  if (names.length === 0) names = allNames;
+  // 实测好用的节点排到池子前面：fallback 组会优先用，url-test 组也更容易选中
+  function orderPreferred(list) {
+    var pref = OPTIONS.preferredNodes || [];
+    if (!pref.length) return list;
+    var head = [], tail = [];
+    list.forEach(function (n) {
+      (pref.some(function (k) { return n.indexOf(k) >= 0; }) ? head : tail).push(n);
+    });
+    return head.concat(tail);
+  }
 
   function pick(patterns) {
     return names.filter(function (n) {
@@ -51,11 +73,11 @@ function main(config) {
   }
 
   // 日常自动池：只放低延迟地区，不再拿美国/英国节点陪跑测速
-  var autoPool = nodesOf(["香港", "台湾", "日本", "新加坡"]);
+  var autoPool = orderPreferred(nodesOf(["香港", "台湾", "日本", "新加坡"]));
   if (autoPool.length === 0) autoPool = names;
   // AI 池：避开香港（OpenAI、Claude 官方支持名单均无香港；台湾在名单内）
   // 可手动钉住单个节点保持 IP 稳定
-  var aiPool = nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国"]);
+  var aiPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国"]));
   if (aiPool.length === 0) aiPool = names;
 
   var testUrl = "https://www.gstatic.com/generate_204";
@@ -71,7 +93,9 @@ function main(config) {
   });
   groups.push({
     name: "AI专用", type: "select",
-    proxies: uniq([regionGroup("台湾"), regionGroup("日本"), regionGroup("新加坡"),
+    // 默认 AI稳定：平时固定用排在前面的节点，死了才顺延，不按延迟来回跳 IP；
+    // 想按速度自动挑就选某个地区组，想钉死就选后面的单个节点
+    proxies: uniq(["AI稳定", regionGroup("台湾"), regionGroup("日本"), regionGroup("新加坡"),
       regionGroup("美国"), regionGroup("韩国"), regionGroup("英国")]
       .concat(aiPool).concat(["节点选择"]))
   });
@@ -93,15 +117,20 @@ function main(config) {
   groups.push({
     name: "自动选择", type: "url-test", proxies: autoPool,
     url: testUrl, interval: OPTIONS.healthInterval,
-    tolerance: OPTIONS.tolerance, lazy: true, "max-failed-times": 3
+    tolerance: OPTIONS.tolerance, lazy: true, "max-failed-times": 2
+  });
+  // AI稳定：故障转移型，顺序即优先级。平时 IP 不跳，当前节点失效才切下一个
+  groups.push({
+    name: "AI稳定", type: "fallback", proxies: aiPool,
+    url: testUrl, interval: 180, lazy: true, "max-failed-times": 2
   });
   // 地区组用 url-test：当前节点超时/失效会自动切到同地区其他节点，
   // 不会像 select 组那样钉死在一个死节点上。lazy 表示用到才测速。
   regions.forEach(function (r) {
     groups.push({
       name: r.name, type: "url-test", proxies: r.nodes,
-      url: testUrl, interval: 300, tolerance: OPTIONS.tolerance,
-      lazy: true, "max-failed-times": 3
+      url: testUrl, interval: 180, tolerance: OPTIONS.tolerance,
+      lazy: true, "max-failed-times": 2
     });
   });
   config["proxy-groups"] = groups;
@@ -135,7 +164,16 @@ function main(config) {
   });
 
   // ---- 规则：自上而下匹配，MATCH 兜底走代理（黑名单模式，和原订阅一致）----
-  config.rules = keep.concat([
+  var customRules = (OPTIONS.customDirect || []).map(function (d) {
+    return "DOMAIN-SUFFIX," + d + ",DIRECT";
+  }).concat((OPTIONS.customProxy || []).map(function (d) {
+    return "DOMAIN-SUFFIX," + d + ",节点选择";
+  }));
+
+  var quicRule = OPTIONS.blockQuic
+    ? ["AND,((DST-PORT,443),(NETWORK,udp)),REJECT"] : [];
+
+  config.rules = keep.concat(customRules).concat([
     // 局域网 / 内网后缀直连（TUN 模式下访问内网设备不绕代理）
     "DOMAIN-SUFFIX,lan,DIRECT",
     "DOMAIN-SUFFIX,local,DIRECT",
@@ -230,7 +268,8 @@ function main(config) {
     // 国内域名 / 国内 IP 直连（规则集每日自动更新）
     "RULE-SET,cn-domain,DIRECT",
     "RULE-SET,cn-ip,DIRECT,no-resolve",
-    "GEOIP,CN,DIRECT",
+    "GEOIP,CN,DIRECT"
+  ]).concat(quicRule).concat([
     // 其余全部走代理（可在「兜底」组切直连）
     "MATCH,兜底"
   ]);
@@ -291,6 +330,8 @@ function main(config) {
   config["log-level"] = "warning";
   config["unified-delay"] = true;
   config["tcp-concurrent"] = true;
+  // 长连接保活：减少 NAT 空闲回收导致的假死/超时断开
+  config["keep-alive-interval"] = 30;
   config.profile = { "store-selected": true, "store-fake-ip": true };
   // 控制接口交还 FlClash 管理，去掉订阅里无密钥的 external-controller
   delete config["external-controller"];
