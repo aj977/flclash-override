@@ -13,6 +13,8 @@ var OPTIONS = {
   preferredNodes: [],   // 实测好用的节点名/关键词，如 ["香港 01", "日本 03"]，优先排前面
   blockedNodes: [],     // 实测总超时的节点名/关键词，如 ["美国 02"]，从各组里排除
   blockQuic: false,     // true 时拦截国外 QUIC(UDP 443) 强制回退 TCP，UDP 差的节点可试
+  preventDnsLeak: true, // TUN 下劫持 53 端口 DNS 并拦截绕过内核的明文 DNS，防泄露
+  publicDnsPolicy: "REJECT", // App 私自查 8.8.8.8/1.1.1.1 等公共 DNS 时：REJECT 拦截逼它用内核 DNS（防泄露），DIRECT 直连放行（连通优先但泄露）
   customDirect: [],     // 自定义直连域名，如 ["example.com", "foo.cn"]，含子域名
   customProxy: []       // 自定义走代理域名，如 ["example.org"]
 };
@@ -72,8 +74,10 @@ function main(config) {
     return uniq(out);
   }
 
-  // 日常自动池：只放低延迟地区，不再拿美国/英国节点陪跑测速
-  var autoPool = orderPreferred(nodesOf(["香港", "台湾", "日本", "新加坡"]));
+  // 日常自动池：台湾/日本/新加坡。香港延迟低但晚高峰不稳，
+  // 不进自动池，只保留在流媒体组和手动列表里
+  var autoPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡"]));
+  if (autoPool.length === 0) autoPool = orderPreferred(nodesOf(["香港", "美国"]));
   if (autoPool.length === 0) autoPool = names;
   // AI 池：避开香港（OpenAI、Claude 官方支持名单均无香港；台湾在名单内）
   // 可手动钉住单个节点保持 IP 稳定
@@ -101,13 +105,14 @@ function main(config) {
   });
   groups.push({
     name: "流媒体", type: "select",
-    proxies: uniq([regionGroup("香港"), regionGroup("台湾"), regionGroup("日本"),
-      regionGroup("新加坡"), regionGroup("美国")].concat(["节点选择", "DIRECT"]))
+    // 流媒体默认新加坡：实测稳定，台湾/日本次之，香港不稳降到后面
+    proxies: uniq([regionGroup("新加坡"), regionGroup("台湾"), regionGroup("日本"),
+      regionGroup("香港"), regionGroup("美国")].concat(["节点选择", "DIRECT"]))
   });
   groups.push({
     name: "Telegram", type: "select",
-    proxies: uniq(["节点选择", regionGroup("香港"), regionGroup("新加坡"),
-      regionGroup("日本"), regionGroup("美国"), "DIRECT"])
+    proxies: uniq(["节点选择", regionGroup("新加坡"), regionGroup("日本"),
+      regionGroup("香港"), regionGroup("美国"), "DIRECT"])
   });
   groups.push({
     name: "广告拦截", type: "select",
@@ -116,20 +121,20 @@ function main(config) {
   groups.push({ name: "兜底", type: "select", proxies: ["节点选择", "DIRECT"] });
   groups.push({
     name: "自动选择", type: "url-test", proxies: autoPool,
-    url: testUrl, interval: OPTIONS.healthInterval,
+    url: testUrl, interval: OPTIONS.healthInterval, timeout: 3000, "expected-status": 204,
     tolerance: OPTIONS.tolerance, lazy: true, "max-failed-times": 2
   });
   // AI稳定：故障转移型，顺序即优先级。平时 IP 不跳，当前节点失效才切下一个
   groups.push({
     name: "AI稳定", type: "fallback", proxies: aiPool,
-    url: testUrl, interval: 180, lazy: true, "max-failed-times": 2
+    url: testUrl, interval: 180, timeout: 3000, "expected-status": 204, lazy: true, "max-failed-times": 2
   });
   // 地区组用 url-test：当前节点超时/失效会自动切到同地区其他节点，
   // 不会像 select 组那样钉死在一个死节点上。lazy 表示用到才测速。
   regions.forEach(function (r) {
     groups.push({
       name: r.name, type: "url-test", proxies: r.nodes,
-      url: testUrl, interval: 180, tolerance: OPTIONS.tolerance,
+      url: testUrl, interval: 180, timeout: 3000, "expected-status": 204, tolerance: OPTIONS.tolerance,
       lazy: true, "max-failed-times": 2
     });
   });
@@ -170,6 +175,17 @@ function main(config) {
     return "DOMAIN-SUFFIX," + d + ",节点选择";
   }));
 
+  var publicDnsRules = [
+    "IP-CIDR,8.8.8.8/32," + OPTIONS.publicDnsPolicy + ",no-resolve",
+    "IP-CIDR,8.8.4.4/32," + OPTIONS.publicDnsPolicy + ",no-resolve",
+    "IP-CIDR,1.1.1.1/32," + OPTIONS.publicDnsPolicy + ",no-resolve",
+    "IP-CIDR,1.0.0.1/32," + OPTIONS.publicDnsPolicy + ",no-resolve",
+    "IP-CIDR,9.9.9.9/32," + OPTIONS.publicDnsPolicy + ",no-resolve"
+  ];
+  var dnsGuardRules = OPTIONS.preventDnsLeak ? [
+    "AND,((DST-PORT,53),(NETWORK,udp)),REJECT",
+    "AND,((DST-PORT,53),(NETWORK,tcp)),REJECT"
+  ] : [];
   var quicRule = OPTIONS.blockQuic
     ? ["AND,((DST-PORT,443),(NETWORK,udp)),REJECT"] : [];
 
@@ -192,7 +208,10 @@ function main(config) {
     "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
     "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
     // NTP 对时直连，避免时间不准导致节点 TLS 失败
-    "AND,((DST-PORT,123),(NETWORK,udp)),DIRECT",
+    "AND,((DST-PORT,123),(NETWORK,udp)),DIRECT"
+    // 防 DNS 泄露规则在下面拼接：局域网 DNS 已在上面放行，
+    // 其余明文 53 端口一律拦截，逼查询走内核的加密 DNS 分工
+  ]).concat(publicDnsRules).concat(dnsGuardRules).concat([
     // 广告（可在「广告拦截」组一键关闭）
     "RULE-SET,ads,广告拦截",
     // AI：规则集 + 手写兜底，全部进 AI专用 组
@@ -289,13 +308,13 @@ function main(config) {
     "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
     // 国外域名：经代理用 Cloudflare/Google DoH，不再先问国内 DNS
     nameserver: [
-      "https://dns.cloudflare.com/dns-query",
-      "https://dns.google/dns-query"
+      "https://1.1.1.1/dns-query#节点选择",
+      "https://8.8.8.8/dns-query#节点选择"
     ],
     // 国内域名：直连国内 DoH，拿到就近 CDN
     "direct-nameserver": [
-      "https://doh.pub/dns-query",
-      "https://dns.alidns.com/dns-query"
+      "https://doh.pub/dns-query#DIRECT",
+      "https://dns.alidns.com/dns-query#DIRECT"
     ],
     "nameserver-policy": oldPolicy,
     "fake-ip-filter": uniq(oldFilter.concat([
@@ -321,6 +340,14 @@ function main(config) {
     },
     "skip-domain": ["+.push.apple.com"]
   };
+
+  // ---- TUN DNS 劫持：系统/App 发往任意 DNS 服务器的 53 端口查询，
+  // 全部被内核接管，按上面的加密 DNS 分工应答，不给明文泄露留口子。
+  // TUN 本身的开关在 FlClash 界面里，脚本只能预置劫持参数。
+  if (OPTIONS.preventDnsLeak) {
+    config.tun = config.tun || {};
+    config.tun["dns-hijack"] = ["any:53", "tcp://any:53"];
+  }
 
   // ---- 基础项 ----
   config.mode = "rule";
