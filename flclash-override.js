@@ -21,6 +21,18 @@ var OPTIONS = {
 
 function main(config) {
   var proxies = config.proxies || [];
+  // 重名节点改名去重：拼凑型订阅常有同名节点，新内核会因 duplicate name
+  // 拒绝生成配置，导致整份订阅加载失败。第二个起加 #2、#3 后缀。
+  var seenNames = {};
+  proxies.forEach(function (p) {
+    if (!p.name) return;
+    if (seenNames[p.name]) {
+      var i = 2, candidate = p.name + " #" + i;
+      while (seenNames[candidate]) { i++; candidate = p.name + " #" + i; }
+      p.name = candidate;
+    }
+    seenNames[p.name] = true;
+  });
   var allNames = proxies.map(function (p) { return p.name; });
   // 排除信息/假节点和用户标记总超时的节点，避免自动组选到它们
   var badPattern = /官网|剩余|到期|流量|订阅|通知|公告|客服|群组|频道/;
@@ -60,6 +72,7 @@ function main(config) {
     { name: "美国", nodes: pick([/美国|美國/, /United\s?States/i, /\bUS\b/i, /\bUSA\b/i]) },
     { name: "韩国", nodes: pick([/韩国|韓國/, /Korea/i, /\bKR\b/i]) },
     { name: "英国", nodes: pick([/英国|英國/, /United\s?Kingdom/i, /\bUK\b/i, /\bGB\b/i]) },
+    { name: "瑞士", nodes: pick([/瑞士/, /Switzerland/i, /\bCH\b/i]) },
     { name: "越南", nodes: pick([/越南/, /Vietnam/i, /\bVN\b/i]) }
   ].filter(function (r) { return r.nodes.length > 0; });
 
@@ -81,7 +94,7 @@ function main(config) {
   if (autoPool.length === 0) autoPool = names;
   // AI 池：避开香港（OpenAI、Claude 官方支持名单均无香港；台湾在名单内）
   // 可手动钉住单个节点保持 IP 稳定
-  var aiPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国"]));
+  var aiPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国", "瑞士"]));
   if (aiPool.length === 0) aiPool = names;
 
   var testUrl = "https://www.gstatic.com/generate_204";
@@ -100,7 +113,7 @@ function main(config) {
     // 默认地区组（台湾优先）：按延迟自动挑、节点死了自动换；
     // 想固定 IP 不跳就选 AI稳定，想钉死某个节点就选后面的单个节点
     proxies: uniq([regionGroup("台湾"), regionGroup("日本"), regionGroup("新加坡"),
-      regionGroup("美国"), regionGroup("韩国"), regionGroup("英国"), "AI稳定"]
+      regionGroup("美国"), regionGroup("韩国"), regionGroup("英国"), regionGroup("瑞士"), "AI稳定"]
       .concat(aiPool).concat(["节点选择"]))
   });
   groups.push({
