@@ -89,12 +89,21 @@ function main(config) {
 
   // 日常自动池：台湾/日本/新加坡。香港延迟低但晚高峰不稳，
   // 不进自动池，只保留在流媒体组和手动列表里
-  var autoPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡"]));
-  if (autoPool.length === 0) autoPool = orderPreferred(nodesOf(["香港", "美国"]));
+  // _B 后缀多为 Cloudflare 中转备用节点：延迟可能低但带宽受限，
+  // 自动池里排到最后，只作兜底，不抢主力节点的位置
+  function deprioritizeBackup(list) {
+    var main = [], backup = [];
+    list.forEach(function (n) {
+      (/_B\d*$/.test(n) ? backup : main).push(n);
+    });
+    return main.concat(backup);
+  }
+  var autoPool = deprioritizeBackup(orderPreferred(nodesOf(["台湾", "日本", "新加坡"])));
+  if (autoPool.length === 0) autoPool = deprioritizeBackup(orderPreferred(nodesOf(["香港", "美国"])));
   if (autoPool.length === 0) autoPool = names;
   // AI 池：避开香港（OpenAI、Claude 官方支持名单均无香港；台湾在名单内）
   // 可手动钉住单个节点保持 IP 稳定
-  var aiPool = orderPreferred(nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国", "瑞士"]));
+  var aiPool = deprioritizeBackup(orderPreferred(nodesOf(["台湾", "日本", "新加坡", "美国", "韩国", "英国", "瑞士"])));
   if (aiPool.length === 0) aiPool = names;
 
   var testUrl = "https://www.gstatic.com/generate_204";
